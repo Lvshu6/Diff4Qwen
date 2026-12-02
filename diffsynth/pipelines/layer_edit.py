@@ -1,3 +1,4 @@
+import hashlib
 import inspect
 import torch
 import torch.utils.checkpoint
@@ -16,6 +17,67 @@ from ..models.layer_edit_dit import LayerEditDiT
 from ..models.qwen_image_text_encoder import QwenImageTextEncoder
 from ..models.qwen_image_vae import QwenImageVAE
 from .qwen_image import QwenImageUnit_PromptEmbedder
+
+
+# The RGBA VAE works at 1/8 of the pixel resolution, so every crop box is a multiple of this grid.
+CROP_GRID = 8
+# Pixels added around a layer's mask before the grid alignment (the VAE's 3x3 convolutions see a little context).
+CROP_MARGIN = 12
+
+
+def mask_crop_box(mask: torch.Tensor, grid: int = CROP_GRID, margin: int = CROP_MARGIN):
+    """
+    (x0, y0, x1, y1) in pixels, the crop box of one full-resolution mask (H, W) in [0, 1] (white = 1):
+    the tight bounding box of the white region, `margin` pixels of context on every side, snapped outward to a
+    `grid`-pixel grid. The snapping can add up to `grid - 1` pixels on top of `margin`. An all-black mask has no
+    content and gets the full image (the safest box; those layers are empty anyway).
+    """
+    height, width = mask.shape
+    white_rows = torch.any(mask > 0, dim=1)
+    white_cols = torch.any(mask > 0, dim=0)
+    if not bool(white_rows.any()):
+        return (0, 0, width, height)
+    rows = torch.nonzero(white_rows).flatten()
+    cols = torch.nonzero(white_cols).flatten()
+    y0 = max(0, int(rows[0]) - margin)
+    y1 = min(height, int(rows[-1]) + 1 + margin)
+    x0 = max(0, int(cols[0]) - margin)
+    x1 = min(width, int(cols[-1]) + 1 + margin)
+    x0 = (x0 // grid) * grid
+    y0 = (y0 // grid) * grid
+    x1 = min(width, -(-x1 // grid) * grid)
+    y1 = min(height, -(-y1 // grid) * grid)
+    return (x0, y0, x1, y1)
+
+
+def layer_crop_mask(latents: torch.Tensor, crop_boxes):
+    """
+    (1, 1, F, h, w) bool: True inside each frame's latent crop box. `crop_boxes` is (F, 4) in pixels (the latent is
+    the pixel box / 8). The cells outside a crop box are not valid latents (zeros), so training never counts them.
+    """
+    _, _, num_frames, height, width = latents.shape
+    crop_boxes = torch.as_tensor(crop_boxes, dtype=torch.long, device=latents.device)
+    keep = torch.zeros((1, 1, num_frames, height, width), dtype=torch.bool, device=latents.device)
+    for frame_id in range(min(num_frames, crop_boxes.shape[0])):
+        x0, y0, x1, y1 = (crop_boxes[frame_id] // 8).tolist()
+        keep[:, :, frame_id, y0:y1, x0:x1] = True
+    return keep
+
+
+def decode_rgba_frame(pipe, latent: torch.Tensor, crop_box=None):
+    """
+    Decode one layer latent: (B, 16, h, w) -> (B, 4, h * 8, w * 8) in [-1, 1].
+    With `crop_box`, only the latent inside the box is decoded, and the result is pasted on a fully transparent
+    canvas (RGB 0, alpha -1), so the cost follows the layer's content instead of the whole canvas.
+    """
+    if crop_box is None:
+        return pipe.vae.decode(latent).float().clamp(-1, 1)
+    x0, y0, x1, y1 = [int(v) for v in crop_box]
+    image = pipe.vae.decode(latent[:, :, y0 // 8:y1 // 8, x0 // 8:x1 // 8]).float().clamp(-1, 1)
+    canvas = torch.zeros((image.shape[0], 4, latent.shape[2] * 8, latent.shape[3] * 8), dtype=image.dtype, device=image.device)
+    canvas[:, 3] = -1
+    canvas[:, :, y0:y1, x0:x1] = image
+    return canvas
 
 
 class LayerEditPipeline(BasePipeline):
@@ -46,6 +108,8 @@ class LayerEditPipeline(BasePipeline):
             LayerEditUnit_ShapeChecker(),
             LayerEditUnit_NoiseInitializer(),
             LayerEditUnit_PromptEmbedder(),
+            # The crop boxes come from the masks and are needed by the layer encoder below.
+            LayerEditUnit_CropBoxes(),
             LayerEditUnit_LayerInputImageEmbedder(),
             LayerEditUnit_InputLayersEmbedder(),
             LayerEditUnit_MaskEmbedder(),
@@ -80,10 +144,22 @@ class LayerEditPipeline(BasePipeline):
         return pipe
 
 
-    def encode_rgba_image(self, image: Image.Image, height: int, width: int):
+    def encode_rgba_image(self, image: Image.Image, height: int, width: int, crop_box=None):
+        """
+        (1, C, 1, H, W) latents of one image. With `crop_box` (pixels, a multiple of 8), only the pixels inside the
+        box go through the VAE and the result is pasted back into the full-size latent; the rest is zero, and it
+        lies outside the image's mask (see `mask_crop_box`), so the DiT and the losses never use it.
+        """
         image = image.convert("RGBA").resize((width, height))
         image = self.preprocess_image(image).to(device=self.device, dtype=self.torch_dtype)
-        latents = self.vae.encode(image)
+        if crop_box is None:
+            latents = self.vae.encode(image)
+        else:
+            x0, y0, x1, y1 = [int(v) for v in crop_box]
+            latents = self.vae.encode(image[:, :, y0:y1, x0:x1])
+            full = latents.new_zeros((latents.shape[0], latents.shape[1], height // 8, width // 8))
+            full[:, :, y0 // 8:y1 // 8, x0 // 8:x1 // 8] = latents
+            latents = full
         return latents.unsqueeze(2)  # (1, C, 1, H, W)
 
 
@@ -164,9 +240,12 @@ class LayerEditPipeline(BasePipeline):
             transparent = Image.new("RGBA", (inputs_shared["width"], inputs_shared["height"]), (0, 0, 0, 0))
             latents = torch.where(keep, latents, self.encode_rgba_image(transparent, inputs_shared["height"], inputs_shared["width"]))
         latents = latents[:, :, 1:]
+        crop_boxes = inputs_shared.get("crop_boxes")
         layers = []
         for layer_id in range(latents.shape[2]):
-            image = self.vae.decode(latents[:, :, layer_id])
+            # Only the mask's crop box is decoded, pasted on a transparent canvas (full image without crop boxes).
+            crop_box = None if crop_boxes is None else crop_boxes[layer_id + 1]
+            image = decode_rgba_frame(self, latents[:, :, layer_id], crop_box)
             layers.append(self.vae_output_to_image(image))
         self.load_models_to_device([])
         return layers
@@ -242,6 +321,40 @@ class LayerEditUnit_LayerInputImageEmbedder(PipelineUnit):
 
 
 
+class LayerEditUnit_CropBoxes(PipelineUnit):
+    """
+    One crop box per frame, aligned with the 1 + n frames: the composite (frame 0) always uses the full image, and
+    every layer uses the bounding box of its own mask (`mask_crop_box`; missing masks are full, like in the mask
+    unit). The boxes only crop the VAE encode / decode: the latents stay full-size, and the cells outside a box are
+    outside every mask, so the DiT never sees them and the loss never counts them.
+    `sft:data_process` caches them together with the latents, so training reads them without recomputing masks.
+    -> crop_boxes (1 + n, 4) int32, (x0, y0, x1, y1) in pixels, each coordinate a multiple of 8.
+    """
+    def __init__(self):
+        super().__init__(
+            input_params=("mask", "layer_num", "height", "width"),
+            output_params=("crop_boxes",),
+        )
+
+    def process(self, pipe: LayerEditPipeline, mask, layer_num, height, width):
+        if mask is None:
+            return {}  # Every frame is encoded / decoded in full.
+        if not isinstance(mask, list):
+            mask = [mask]
+        num_frames = 1 + layer_num
+        if len(mask) > num_frames:
+            raise ValueError(f"Got {len(mask)} masks, but only 1 + {layer_num} frames (layer_input_image + layers).")
+        mask = mask + [None] * (num_frames - len(mask))
+        boxes = [(0, 0, width, height)]
+        for image in mask[1:]:
+            if image is None:
+                boxes.append((0, 0, width, height))
+            else:
+                boxes.append(mask_crop_box(LayerEditUnit_MaskEmbedder.mask_to_tensor(image, height, width)))
+        return {"crop_boxes": torch.tensor(boxes, dtype=torch.int32)}
+
+
+
 class LayerEditUnit_InputLayersEmbedder(PipelineUnit):
     """
     Build the initial latents: noise for all 1 + n frames (as Qwen-Image-Layered, frame 0 is generated too).
@@ -250,19 +363,25 @@ class LayerEditUnit_InputLayersEmbedder(PipelineUnit):
     """
     def __init__(self):
         super().__init__(
-            input_params=("input_image", "noise", "first_frame_latents", "height", "width"),
+            input_params=("input_image", "noise", "first_frame_latents", "height", "width", "crop_boxes"),
             output_params=("latents", "input_latents"),
             onload_model_names=("vae",)
         )
 
-    def process(self, pipe: LayerEditPipeline, input_image, noise, first_frame_latents, height, width):
+    def process(self, pipe: LayerEditPipeline, input_image, noise, first_frame_latents, height, width, crop_boxes=None):
         latents = noise.clone()
         if input_image is None:
             return {"latents": latents}
         pipe.load_models_to_device(self.onload_model_names)
         if not isinstance(input_image, list):
             input_image = [input_image]
-        layer_latents = torch.concat([pipe.encode_rgba_image(image, height, width) for image in input_image], dim=2)
+        # Frame 0 (the composite) is always encoded in full; the layers use their mask's crop box when cached.
+        boxes = [None] * len(input_image)
+        if crop_boxes is not None:
+            boxes = [crop_boxes[i + 1] if i + 1 < len(crop_boxes) else None for i in range(len(input_image))]
+        layer_latents = torch.concat([
+            pipe.encode_rgba_image(image, height, width, box) for image, box in zip(input_image, boxes)
+        ], dim=2)
         if first_frame_latents is not None:
             input_latents = torch.concat([first_frame_latents, layer_latents], dim=2)
         else:
@@ -345,32 +464,53 @@ def parse_rgba_loss_blocks(config: str):
 
 
 
-def rgba_losses(pipe: LayerEditPipeline, x0_pred: torch.Tensor, x0_target: torch.Tensor, max_frames: int = None):
+def rgba_losses(
+    pipe: LayerEditPipeline,
+    x0_pred: torch.Tensor,
+    x0_target: torch.Tensor,
+    max_frames: int = None,
+    crop_boxes=None,
+    frame_mask: torch.Tensor = None,
+):
     """
     Decode the predicted / target latents with the (frozen) RGBA VAE and return (rgb_loss, alpha_loss).
     The RGB loss is weighted by the target alpha, since colors of transparent pixels are meaningless.
     With `max_frames`, the losses are computed on that many random frames (layers), an unbiased estimate of the mean.
+    `crop_boxes` (1 + n, 4): layer frame i is decoded inside crop_boxes[i + 1] only, pasted on a transparent canvas,
+    so the decode cost follows the layer's content (the transparent rest contributes no error, so the losses are
+    normalized exactly as with a full decode). `frame_mask` (n,) bool: the layers that count.
+    One frame is decoded at a time and the decoder activations are recomputed in the backward pass, so the memory is
+    that of a single frame whatever the number of layers (a sample can have hundreds).
     """
     x0_pred = rearrange(x0_pred, "b c f h w -> (b f) c h w").to(pipe.torch_dtype)
     x0_target = rearrange(x0_target, "b c f h w -> (b f) c h w").to(pipe.torch_dtype)
-    if max_frames is not None and x0_pred.shape[0] > max_frames:
-        frames = torch.randperm(x0_pred.shape[0], device=x0_pred.device)[:max_frames]
-        x0_pred, x0_target = x0_pred[frames], x0_target[frames]
-    # One frame at a time, and the decoder activations are recomputed in the backward pass, so the memory is that of
-    # a single frame whatever the number of layers (a sample can have hundreds).
-    decode = lambda x: pipe.vae.decode(x).float().clamp(-1, 1)
-    image_pred = torch.cat([
-        torch.utils.checkpoint.checkpoint(decode, frame, use_reentrant=False) if frame.requires_grad else decode(frame)
-        for frame in x0_pred.split(1)
-    ])
-    with torch.no_grad():
-        image_target = torch.cat([decode(frame) for frame in x0_target.split(1)])
-    alpha_pred = (image_pred[:, 3:4] + 1) / 2
-    alpha_target = (image_target[:, 3:4] + 1) / 2
-    alpha_loss = torch.nn.functional.mse_loss(alpha_pred, alpha_target)
-    rgb_error = (image_pred[:, :3] - image_target[:, :3]).pow(2) * alpha_target
-    rgb_loss = rgb_error.sum() / (alpha_target.sum() * 3).clamp_min(1.0)
-    return rgb_loss, alpha_loss
+    frames = torch.arange(x0_pred.shape[0], device=x0_pred.device)
+    if frame_mask is not None:
+        frames = frames[torch.as_tensor(frame_mask, device=frames.device).bool()]
+    if max_frames is not None and frames.shape[0] > max_frames:
+        frames = frames[torch.randperm(frames.shape[0], device=frames.device)[:max_frames]]
+
+    alpha_error_sum = x0_pred.new_zeros(())
+    rgb_error_sum = x0_pred.new_zeros(())
+    alpha_weight_sum = x0_pred.new_zeros(())
+    pixel_count = 0
+    for frame_id in frames.tolist():
+        crop_box = None if crop_boxes is None else crop_boxes[frame_id + 1]
+        decode = lambda x, crop_box=crop_box: decode_rgba_frame(pipe, x, crop_box)
+        frame = x0_pred[frame_id:frame_id + 1]
+        image_pred = torch.utils.checkpoint.checkpoint(decode, frame, use_reentrant=False) if frame.requires_grad else decode(frame)
+        with torch.no_grad():
+            image_target = decode(x0_target[frame_id:frame_id + 1])
+        alpha_pred = (image_pred[:, 3:4] + 1) / 2
+        alpha_target = (image_target[:, 3:4] + 1) / 2
+        alpha_error_sum = alpha_error_sum + (alpha_pred - alpha_target).pow(2).sum()
+        rgb_error_sum = rgb_error_sum + ((image_pred[:, :3] - image_target[:, :3]).pow(2) * alpha_target).sum()
+        alpha_weight_sum = alpha_weight_sum + alpha_target.sum() * 3
+        pixel_count += alpha_pred.numel()
+    if pixel_count == 0:
+        zero = x0_pred.sum() * 0
+        return zero, zero
+    return rgb_error_sum / alpha_weight_sum.clamp_min(1.0), alpha_error_sum / pixel_count
 
 
 
@@ -384,6 +524,140 @@ def alpha_time_weight(sigma: float, sigma_start: float = 0.85, sigma_end: float 
 
 
 
+def occlusion_edges(layer_masks: torch.Tensor):
+    """
+    Edges of the occlusion DAG, from the layers' masks at the latent resolution (n, h, w), `> 0` = layer content.
+    The frames follow the PSD layer order, bottom to top, so layer i is covered by layer j for every i < j (the
+    masks are amodal: a lower layer's mask also spans the part the upper layers hide). An edge i -> j is added
+    when the two masks have a common pixel: a valid order must draw i before j, otherwise j's pixels would cover i's
+    and the composite would change. Pairs without overlap commute and stay unconstrained.
+    """
+    num_layers = layer_masks.shape[0]
+    occupied = layer_masks.bool().to("cpu")
+    edges = []
+    for i in range(num_layers):
+        for j in range(i + 1, num_layers):
+            if bool((occupied[i] & occupied[j]).any()):
+                edges.append((i, j))
+    return edges
+
+
+def kahn_random_order(successors, indegree):
+    """Kahn's algorithm, picking uniformly at random among the nodes with no predecessor left."""
+    indegree = list(indegree)
+    available = [node for node, degree in enumerate(indegree) if degree == 0]
+    order = []
+    while available:
+        node = available.pop(int(torch.randint(len(available), (1,)).item()))
+        order.append(node)
+        for next_node in successors[node]:
+            indegree[next_node] -= 1
+            if indegree[next_node] == 0:
+                available.append(next_node)
+    return order
+
+
+def sample_topological_order(layer_masks: torch.Tensor, avoid=(), attempts: int = 8):
+    """
+    A random topological order (a list of the original layer ids) of the occlusion DAG of `layer_masks`.
+    Orders in `avoid` are retried up to `attempts` times, so repeated visits of a sample get different orders when
+    the DAG allows it (a fully constrained sample has only one order, which is then returned again).
+    """
+    num_layers = layer_masks.shape[0]
+    successors = [[] for _ in range(num_layers)]
+    indegree = [0] * num_layers
+    for i, j in occlusion_edges(layer_masks):
+        successors[i].append(j)
+        indegree[j] += 1
+    order = None
+    for _ in range(max(1, attempts)):
+        order = kahn_random_order(successors, indegree)
+        if tuple(order) not in avoid:
+            return order
+    return order
+
+
+# The last topological orders used per sample, keyed by a fingerprint of its cached latents (see `sample_layer_order`).
+TOPOLOGY_RECORDS = {}
+
+
+def sample_fingerprint(input_latents: torch.Tensor):
+    # Cheap and stable across cache reloads: 64 sampled cells per frame, hashed.
+    frame_stride = max(1, input_latents.shape[-2] // 8)
+    width_stride = max(1, input_latents.shape[-1] // 8)
+    sample = input_latents[:, :, :, ::frame_stride, ::width_stride].detach().to(device="cpu", dtype=torch.float32).numpy()
+    return hashlib.blake2b(sample.tobytes(), digest_size=16).hexdigest()
+
+
+def sample_layer_order(inputs: dict, max_per_epoch: int = 3, attempts: int = 8):
+    """
+    π for `shuffle_topology`: one random topological order of this sample's layers, or None when there is nothing to
+    shuffle (no masks, fewer than two layers). The last `max_per_epoch` orders of the sample are remembered, so the
+    (up to `max_per_epoch`) visits of a sample in one epoch tend to use different orders.
+    """
+    masks = inputs.get("masks")
+    if masks is None:
+        return None
+    if masks.shape[1] != 1:
+        masks = masks.float().mean(dim=1, keepdim=True)  # older caches: channel-replicated masks
+    layer_masks = masks[0, 0, 1:] > 0
+    if layer_masks.shape[0] < 2:
+        return None
+    record = TOPOLOGY_RECORDS.setdefault(sample_fingerprint(inputs["input_latents"]), [])
+    order = sample_topological_order(layer_masks, avoid=record, attempts=attempts)
+    if order is None:
+        return None
+    record.append(tuple(order))
+    del record[:-max(1, max_per_epoch)]
+    return order
+
+
+def reorder_layers(inputs: dict, order):
+    """
+    Apply π to the layers (frames 1..n): `input_latents`, `masks` and `crop_boxes` move as one block, frame 0 stays.
+    New tensors are built (index_select), nothing is modified in place. The noise and the timestep are untouched, so
+    after this the layer at position k is the layer π[k] of the cached sample, and the loss pairs it with its own
+    noise / target as usual.
+    """
+    frame_ids = torch.tensor([0] + [int(i) + 1 for i in order])
+    input_latents = inputs["input_latents"]
+    inputs["input_latents"] = input_latents.index_select(2, frame_ids.to(input_latents.device))
+    masks = inputs.get("masks")
+    if masks is not None:
+        inputs["masks"] = masks.index_select(2, frame_ids.to(masks.device))
+    crop_boxes = inputs.get("crop_boxes")
+    if crop_boxes is not None:
+        crop_boxes = torch.as_tensor(crop_boxes)
+        inputs["crop_boxes"] = crop_boxes.index_select(0, frame_ids.to(crop_boxes.device))
+
+
+def sample_layer_targets(num_layers: int, mask_layer_ratio: float, mask_layer_ratio_min: float = 0.5):
+    """
+    BERT-style layer split: the layers whose loss counts (the reconstruction targets). The masked fraction is drawn
+    uniformly in [`mask_layer_ratio_min`, `mask_layer_ratio`] (defaults 0.5 and 1.0 -> 50%-100%); at least one layer
+    is always a target. The other layers stay in the DiT as noised context.
+    """
+    low = min(max(mask_layer_ratio_min, 0.0), 1.0)
+    high = min(max(mask_layer_ratio, 0.0), 1.0)
+    low = min(low, high)
+    ratio = low + (high - low) * torch.rand(1).item()
+    count = min(num_layers, max(1, int(round(ratio * num_layers))))
+    targets = torch.zeros(num_layers, dtype=torch.bool)
+    targets[torch.randperm(num_layers)[:count]] = True
+    return targets
+
+
+def override_visible_velocities(noise_pred: torch.Tensor, training_target: torch.Tensor, layer_targets: torch.Tensor):
+    """
+    Replace the predicted velocity of the visible layers (the ones that are not targets) by the ground-truth
+    velocity, detached. They are context: x0 = x_t - sigma * v is then exactly their target latent, so they
+    contribute no error and no gradient to the decoded RGB / alpha losses either.
+    """
+    visible = ~torch.as_tensor(layer_targets, device=noise_pred.device).bool()
+    layers = torch.where(visible.view(1, 1, -1, 1, 1), training_target[:, :, 1:].detach(), noise_pred[:, :, 1:])
+    return torch.cat([noise_pred[:, :, :1], layers], dim=2)
+
+
 def LayerEditRGBALoss(
     pipe: LayerEditPipeline,
     rgba_loss_blocks: list = (),
@@ -392,6 +666,10 @@ def LayerEditRGBALoss(
     alpha_sigma_start: float = 0.85,
     alpha_sigma_end: float = 0.3,
     alpha_max_frames: int = 4,
+    shuffle_topology: bool = False,
+    shuffle_topology_max_per_epoch: int = 3,
+    mask_layer_ratio: float = 1.0,
+    mask_layer_ratio_min: float = 0.5,
     **inputs,
 ):
     """
@@ -425,7 +703,26 @@ def LayerEditRGBALoss(
     of the decoded x0 = x_t - sigma * v is added to the flow-matching loss as alpha_loss_weight * w(sigma) * alpha_loss,
     with w from `alpha_time_weight` (1 early, 0 late). It back-propagates through the whole DiT, like the flow-matching loss.
     The decode is skipped when w = 0, and the loss uses at most `alpha_max_frames` random layers per step.
+
+    Topology augmentation (`shuffle_topology`): before add_noise, the layers (frames 1..n) of `input_latents`, `masks`
+    and `crop_boxes` are gathered with a random topological order π of the occlusion DAG (`occlusion_edges`). Frame 0,
+    the noise and the timestep do not move. π is sampled independently of the timestep and fixed for the step, and
+    the last `shuffle_topology_max_per_epoch` orders of every sample are remembered so its repeated visits in an
+    epoch tend to get different orders. The crop boxes are only decoded (and the latents there only encoded).
+
+    BERT-style layer masking (`mask_layer_ratio` < 1): every step splits the layers into reconstruction targets (the
+    masked ones, i.e. the fraction drawn uniformly in [mask_layer_ratio_min, mask_layer_ratio]) and visible context.
+    With [1.0, 1.0] no split happens: every layer is a target. The visible
+    layers still enter the DiT noised and unchanged (masks, RoPE, timestep), but their predicted velocity is replaced
+    by the ground-truth one, so they are pure context: they contribute no flow-matching error, no RGB / alpha error
+    and no gradient. DiT and RoPE are untouched.
     """
+    # π before add_noise: the layers move as one block, frame 0 / noise / timestep stay.
+    if shuffle_topology:
+        order = sample_layer_order(inputs, shuffle_topology_max_per_epoch)
+        if order is not None:
+            reorder_layers(inputs, order)
+
     max_timestep_boundary = int(inputs.get("max_timestep_boundary", 1) * len(pipe.scheduler.timesteps))
     min_timestep_boundary = int(inputs.get("min_timestep_boundary", 0) * len(pipe.scheduler.timesteps))
 
@@ -435,6 +732,12 @@ def LayerEditRGBALoss(
     noise = torch.randn_like(inputs["input_latents"]) * inputs.get("noise_scale", 1.0)
     inputs["latents"] = pipe.scheduler.add_noise(inputs["input_latents"], noise, timestep)
     training_target = pipe.scheduler.training_target(inputs["input_latents"], noise, timestep)
+
+    # BERT-style split of the layers: the targets get the loss, the others are context. Independent of π and σ.
+    num_layers = inputs["input_latents"].shape[2] - 1
+    # [1.0, 1.0] means "every layer is a target" (no split), so skip building the mask entirely.
+    layer_targets = (sample_layer_targets(num_layers, mask_layer_ratio, mask_layer_ratio_min)
+                     if mask_layer_ratio_min < 1.0 or mask_layer_ratio < 1.0 else None)
 
     # Frame 0 is the composite image: generated like the layers (Qwen-Image-Layered), so it is in the flow-matching
     # loss when its target (layer_input_image) is known. The RGB / alpha losses only use the layers (frames 1..n).
@@ -447,11 +750,24 @@ def LayerEditRGBALoss(
     output = pipe.model_fn(**models, **inputs, timestep=timestep, sparse_tokens=sparse_tokens, return_hidden_states=use_rgba_loss)
     noise_pred, hidden_states, block_kwargs = output if use_rgba_loss else (output, None, None)
 
+    if layer_targets is not None:
+        # Visible layers keep their ground-truth velocity (context, not targets).
+        noise_pred = override_visible_velocities(noise_pred, training_target, layer_targets)
+
+    crop_boxes = inputs.get("crop_boxes")
     keep_all = pipe.dit.kept_latents(inputs.get("masks") if sparse_tokens else None, inputs["latents"])
+    if crop_boxes is not None:
+        # The latents outside a crop box are zeros; never count them (also with sparse_tokens=False).
+        keep_all = keep_all & layer_crop_mask(inputs["latents"], crop_boxes)
     keep = keep_all[:, :, first_layer_frame:]
     training_weight = pipe.scheduler.training_weight(timestep)
     error = (noise_pred[:, :, first_flow_frame:].float() - training_target[:, :, first_flow_frame:].float()).pow(2)
     keep_error = keep_all[:, :, first_flow_frame:].expand_as(error)
+    if layer_targets is not None:
+        # Frame 0 (the composite) always counts; the layers only where they are reconstruction targets.
+        target_frames = torch.ones(inputs["input_latents"].shape[2], dtype=torch.bool, device=error.device)
+        target_frames[1:] = torch.as_tensor(layer_targets, device=error.device)
+        keep_error = keep_error & target_frames[first_flow_frame:].view(1, 1, -1, 1, 1)
     loss = (error * keep_error).sum() / keep_error.sum().clamp_min(1) * training_weight
 
     if alpha_loss_weight > 0:
@@ -463,7 +779,10 @@ def LayerEditRGBALoss(
             # x0 keeps the graph of v, so the alpha loss reaches every DiT parameter. Dropped tokens take the target.
             x0_target = inputs["input_latents"][:, :, first_layer_frame:]
             x0_pred = inputs["latents"][:, :, first_layer_frame:] - sigma * noise_pred[:, :, first_layer_frame:]
-            _, alpha_loss = rgba_losses(pipe, torch.where(keep, x0_pred, x0_target), x0_target, max_frames=alpha_max_frames)
+            _, alpha_loss = rgba_losses(
+                pipe, torch.where(keep, x0_pred, x0_target), x0_target,
+                max_frames=alpha_max_frames, crop_boxes=crop_boxes, frame_mask=layer_targets,
+            )
             loss = loss + alpha_loss_weight * weight * alpha_loss
     if not use_rgba_loss:
         return loss
@@ -482,7 +801,10 @@ def LayerEditRGBALoss(
     sigma = pipe.scheduler.sigmas[timestep_id].to(dtype=noise_pred.dtype, device=noise_pred.device)
     x0_pred = inputs["latents"][:, :, first_layer_frame:] - sigma * noise_pred_layers
     x0_target = inputs["input_latents"][:, :, first_layer_frame:]
-    rgb_loss, alpha_loss = rgba_losses(pipe, torch.where(keep, x0_pred, x0_target), x0_target)
+    rgb_loss, alpha_loss = rgba_losses(
+        pipe, torch.where(keep, x0_pred, x0_target), x0_target,
+        crop_boxes=crop_boxes, frame_mask=layer_targets,
+    )
     grad_rgb, = torch.autograd.grad(rgb_loss, noise_pred_layers, retain_graph=True)
     grad_alpha, = torch.autograd.grad(alpha_loss, noise_pred_layers)
     del x0_pred, noise_pred_layers

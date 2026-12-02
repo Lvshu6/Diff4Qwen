@@ -181,6 +181,14 @@ The groups only route losses. A and B blocks have the same architecture.
 
 **Gradient routing:** take the RGB and alpha gradients with respect to the output of each group's last block, using two `torch.autograd.grad` calls. Re-run each group on detached inputs and add the surrogate `sum(group_output * weighted_gradient)`. The reported loss value stays equal to the flow-matching loss; only the surrogate's gradient matters.
 
+### Training augmentations
+
+Three optional behaviors of `LayerEditRGBALoss`, enabled by default from `train.py`:
+
+- **VAE crop boxes (`crop_boxes`):** every layer's mask defines a bounding box (the white region, at most 12 px of context per side, snapped outward to the 8-pixel VAE grid; an all-black mask keeps the full image). The VAE encodes only the box when caching (`LayerEditUnit_CropBoxes`, cached with the latents) and decodes only the box, pasted on a fully transparent canvas. The latents stay full-size, zero outside the boxes; those cells are outside every mask, so the DiT never sees them and the loss never counts them (also with `--no-sparse_tokens`). Frame 0 (the composite) always uses the full image, and the sparse-token logic is unchanged. Old caches without `crop_boxes` fall back to the full image.
+- **Topology shuffle (`--shuffle_topology`, on by default):** the layers follow the PSD order bottom to top, so for every pair i < j whose masks overlap the order i before j must be kept (otherwise the composite changes). That DAG (edge i -> j for overlapping i < j) is built from the cached masks, a random topological order π is sampled each step (Kahn, uniformly among the available nodes), and `input_latents`, `masks` and `crop_boxes` are gathered along π before `add_noise`. Frame 0, the noise and the timestep do not move, and π is fixed for the step. The last `--shuffle_topology_max_per_epoch` (3) orders of every sample are remembered, so its repeated visits in an epoch (with `--dataset_repeat 3`) get different orders when the DAG allows.
+- **BERT-style layer masking (`--mask_layer_ratio`, default 1.0 = 50%-100%):** each step draws a masked fraction uniformly in [0.5, `mask_layer_ratio`] and marks that many layers as reconstruction targets. The visible layers still enter the DiT noised and unchanged, but their predicted velocity is replaced by the ground-truth one, so they are pure context: no flow-matching error, no RGB / alpha error, no gradient. Frame 0 always stays in the flow-matching loss. DiT and RoPE are untouched. `0` disables it.
+
 ### Commands
 
 Run from the repo root, in this order:
@@ -189,7 +197,7 @@ Run from the repo root, in this order:
 2. **Cache data:** `--task sft:data_process` loads the text encoder and VAE, with no DiT, and writes to `./models/train/LayerEdit_full-cache`.
 3. **Train:** `--task sft:train` reads the cache as its dataset, loads the initial DiT weights and the VAE, and writes to `./models/train/LayerEdit_full_${LOSS_TYPE}`. Use `accelerate_config_14B.yaml`, with `--find_unused_parameters` and `--initialize_model_on_cpu`.
 
-Current settings: `--max_pixels 100000`, `--learning_rate 1e-5`, `--num_epochs 5`, `--extra_inputs "layer_num,layer_input_image,mask"`, `--data_file_keys "image,layer_input_image,mask"`.
+Current settings: `--max_pixels 100000`, `--learning_rate 1e-5`, `--num_epochs 5`, `--dataset_repeat 3` (the three visits of a sample per epoch get different topology orders), `--extra_inputs "layer_num,layer_input_image,mask"`, `--data_file_keys "image,layer_input_image,mask"`. Re-run the caching step (`--task sft:data_process`) to store `crop_boxes`.
 
 `accelerate_config_14B.yaml` (1 process, ZeRO-2, optimizer and parameters offloaded to CPU, bf16) is the recommended config. `accelerate_config_zero3.yaml` is less suitable for `rgba` because the routed loss re-runs blocks and calls `torch.autograd.grad` inside the step.
 

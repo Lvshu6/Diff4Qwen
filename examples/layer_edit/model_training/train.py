@@ -14,6 +14,7 @@ Set this cyclic pattern as the default loss configuration.
 """
 import torch, os, argparse, accelerate, warnings
 from diffsynth.core import UnifiedDataset
+from diffsynth.core.data.compact_layer_dataset import CompactGroupDataset, is_compact_metadata
 from diffsynth.core.data.operators import *
 from diffsynth.pipelines.layer_edit import LayerEditPipeline, LayerEditRGBALoss, parse_rgba_loss_blocks, ModelConfig
 from diffsynth.diffusion import *
@@ -77,6 +78,10 @@ class LayerEditTrainingModule(DiffusionTrainingModule):
         alpha_sigma_start=0.85,
         alpha_sigma_end=0.3,
         alpha_max_frames=4,
+        shuffle_topology=True,
+        shuffle_topology_max_per_epoch=3,
+        mask_layer_ratio=1.0,
+        mask_layer_ratio_min=0.5,
     ):
         super().__init__()
         # Warning
@@ -125,7 +130,25 @@ class LayerEditTrainingModule(DiffusionTrainingModule):
         alpha_kwargs = {"alpha_loss_weight": alpha_loss_weight if loss_type == "alpha_t" else 0.0, "alpha_sigma_start": alpha_sigma_start, "alpha_sigma_end": alpha_sigma_end, "alpha_max_frames": alpha_max_frames}
         if loss_type == "alpha_t":
             print(f"Time-weighted alpha loss: {alpha_kwargs}.")
-        sft_loss = lambda pipe, inputs_shared, inputs_posi, inputs_nega: LayerEditRGBALoss(pipe, rgba_loss_blocks=self.rgba_loss_blocks, sparse_tokens=sparse_tokens, **alpha_kwargs, **inputs_shared, **inputs_posi)
+        # Training augmentations (see LayerEditRGBALoss):
+        #   shuffle_topology: gather the layers with a random topological order of the occlusion DAG every step,
+        #                     remembering the last `shuffle_topology_max_per_epoch` orders of every sample.
+        #   mask_layer_ratio / mask_layer_ratio_min: BERT-style layer split; the layer fraction used as
+        #                     reconstruction targets is drawn uniformly in [mask_layer_ratio_min, mask_layer_ratio];
+        #                     the other layers are visible context (ground-truth velocity). [1.0, 1.0] means every
+        #                     layer is a target and no light context layers are used.
+        if not (0.0 < mask_layer_ratio_min <= mask_layer_ratio <= 1.0):
+            raise ValueError(f"need 0 < mask_layer_ratio_min <= mask_layer_ratio <= 1 (got "
+                             f"{mask_layer_ratio_min}, {mask_layer_ratio}); 1.0/1.0 means every layer is a target.")
+        if shuffle_topology_max_per_epoch < 1:
+            raise ValueError(f"shuffle_topology_max_per_epoch must be at least 1 (got {shuffle_topology_max_per_epoch}).")
+        ratio_text = (f"target fraction uniform in [{mask_layer_ratio_min}, {mask_layer_ratio}]"
+                      if mask_layer_ratio_min < 1.0 or mask_layer_ratio < 1.0
+                      else "off (every layer is a target)")
+        print(f"Shuffle topology: {shuffle_topology} (max {shuffle_topology_max_per_epoch} orders per sample per epoch). Masked layer ratio: {ratio_text}.")
+        augment_kwargs = {"shuffle_topology": shuffle_topology, "shuffle_topology_max_per_epoch": shuffle_topology_max_per_epoch,
+                          "mask_layer_ratio": mask_layer_ratio, "mask_layer_ratio_min": mask_layer_ratio_min}
+        sft_loss = lambda pipe, inputs_shared, inputs_posi, inputs_nega: LayerEditRGBALoss(pipe, rgba_loss_blocks=self.rgba_loss_blocks, sparse_tokens=sparse_tokens, **alpha_kwargs, **augment_kwargs, **inputs_shared, **inputs_posi)
         self.task_to_loss = {
             "sft:data_process": lambda pipe, *args: args,
             "direct_distill:data_process": lambda pipe, *args: args,
@@ -205,6 +228,10 @@ def layer_edit_parser():
     parser.add_argument("--alpha_sigma_end", type=float, default=0.3, help="alpha_t: w(sigma) = 0 for sigma <= this (late denoising, default: 0.3), smoothstep in between.")
     parser.add_argument("--rgba_loss_blocks", type=str, default=None, help="RGB / alpha losses (VAE-decoded prediction vs. GT) and the DiT blocks they update, as comma-separated `first-last:rgb_weight:alpha_weight`. Default: cyclic (A, B, B) over all DiT blocks (* 20 for 60 blocks), A blocks 0.2:0.8, B blocks 0.8:0.2. Other parameters only receive the flow-matching gradient. Empty string disables them.")
     parser.add_argument("--sparse_tokens", default=True, action=argparse.BooleanOptionalAction, help="Only the tokens inside the masks enter the DiT (default). --no-sparse_tokens: all tokens enter the DiT, and the masks still enter as input channels.")
+    parser.add_argument("--shuffle_topology", default=True, action=argparse.BooleanOptionalAction, help="Topology augmentation: every step gathers the layers with a random topological order of the occlusion DAG (masks), so overlapping layers keep their bottom-to-top order. Frame 0, noise and timestep do not move. Default: on.")
+    parser.add_argument("--shuffle_topology_max_per_epoch", type=int, default=3, help="How many topological orders of each sample are remembered (and avoided) per epoch; with --dataset_repeat 3, every visit gets a different order when the DAG allows it (default: 3).")
+    parser.add_argument("--mask_layer_ratio", type=float, default=1.0, help="BERT-style layer masking: upper bound of the layer fraction used as reconstruction targets; drawn uniformly in [--mask_layer_ratio_min, this value]. The remaining layers are context with their ground-truth velocity and no loss. 1.0 together with --mask_layer_ratio_min 1.0 means every layer is a target (no context layers).")
+    parser.add_argument("--mask_layer_ratio_min", type=float, default=0.5, help="BERT-style layer masking: lower bound of the masked fraction (default: 0.5; must satisfy 0 <= min <= --mask_layer_ratio <= 1).")
     parser.add_argument("--initialize_model_on_cpu", default=False, action="store_true", help="Whether to initialize models on CPU.")
     return parser
 
@@ -219,7 +246,20 @@ if __name__ == "__main__":
     rgba_image_operator = ToAbsolutePath(args.dataset_base_path) >> LoadImage(convert_RGB=False, convert_RGBA=True) >> ImageCropAndResize(args.height, args.width, args.max_pixels, 16, 16)
     # Mask entries may be null (-> all white).
     mask_operator = RouteByType(operator_map=[(str, rgba_image_operator), (type(None), lambda data: None)])
-    dataset = UnifiedDataset(
+    if is_compact_metadata(args.dataset_metadata_path):
+        # Compact metadata: `image` is a nested list of layer PNGs; groups and masks are rendered here, at the
+        # data-process stage, so no rendered group/mask PNG has to be stored.
+        print(f"Compact metadata detected: rendering groups from {args.dataset_metadata_path}")
+        dataset = CompactGroupDataset(
+            base_path=args.dataset_base_path,
+            metadata_path=args.dataset_metadata_path,
+            repeat=args.dataset_repeat,
+            max_pixels=args.max_pixels,
+            height=args.height,
+            width=args.width,
+        )
+    else:
+        dataset = UnifiedDataset(
         base_path=args.dataset_base_path,
         metadata_path=args.dataset_metadata_path,
         repeat=args.dataset_repeat,
@@ -246,7 +286,7 @@ if __name__ == "__main__":
                 (list, SequencialProcess(rgba_image_operator)),
             ]),
         }
-    )
+        )
     model = LayerEditTrainingModule(
         model_paths=args.model_paths,
         model_id_with_origin_paths=args.model_id_with_origin_paths,
@@ -277,6 +317,10 @@ if __name__ == "__main__":
         alpha_sigma_start=args.alpha_sigma_start,
         alpha_sigma_end=args.alpha_sigma_end,
         alpha_max_frames=args.alpha_max_frames,
+        shuffle_topology=args.shuffle_topology,
+        shuffle_topology_max_per_epoch=args.shuffle_topology_max_per_epoch,
+        mask_layer_ratio=args.mask_layer_ratio,
+        mask_layer_ratio_min=args.mask_layer_ratio_min,
     )
     model_logger = ModelLogger(
         args.output_path,
